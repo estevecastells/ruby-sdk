@@ -439,3 +439,18 @@ transport = MCP::Server::Transports::StreamableHTTPTransport.new(server, max_req
 
 Unlike the deployment options above, these bounds apply to both lifecycles:
 requests of the [modern lifecycle](/server/discover/#the-stateless-modern-lifecycle) are read through the same byte and nesting limits.
+
+### Server Card
+
+`server_card:` takes an experimental [Server Card](/extensions/server-cards/) (SEP-2127), a public JSON document that describes
+the server for discovery before connecting, and serves it at `/server-card` below the path the transport is mounted at,
+which is `<streamable-http-url>/server-card` when it is mounted at its endpoint:
+
+```ruby
+card = MCP::ServerCard.from_server(server, url: "https://mcp.example.com/mcp")
+transport = MCP::Server::Transports::StreamableHTTPTransport.new(server, server_card: card)
+# mount transport => "/mcp" serves the card at /mcp/server-card
+```
+
+The card is served ahead of bearer enforcement and the `Origin` check, since clients read it before they hold a credential
+and from any origin; the `Host` check still applies.

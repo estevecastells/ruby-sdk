@@ -127,6 +127,30 @@ open CORS (`Access-Control-Allow-Origin: *`, since browser-based clients read th
 with `304 Not Modified`. HEAD gets the headers of a GET, OPTIONS answers the CORS preflight a conditional GET needs,
 and other methods get HTTP 405.
 
+### Streamable HTTP Transport
+
+Pass the card to the transport, and it serves the card at `/server-card` below the path it is mounted at.
+A transport run at the root of a Rack app (`run(transport)`, no `map`) serves it at `/server-card`.
+
+```ruby
+transport = MCP::Server::Transports::StreamableHTTPTransport.new(server, server_card: card)
+
+# config/routes.rb
+Rails.application.routes.draw do
+  mount transport => "/mcp" # MCP at /mcp, the card at /mcp/server-card
+end
+
+# config.ru
+map("/mcp") { run(transport) }
+```
+
+The card is public discovery metadata, read before a client holds any credential and from any origin,
+so the transport serves it ahead of `token_verifier:` enforcement and the `Origin` check.
+Authentication applied above the transport, such as `MCP::Server::OAuth::Middleware` or another Rack middleware in front of it,
+still covers this path: exempt the card's path there, or serve the card with `RackApp` outside it.
+The `Host` check of the [DNS rebinding protection](/server/transports/#streamable-http-transport) still applies,
+so a deployment widens `allowed_hosts:` for its card as it does for its endpoint.
+
 ### Rails Controller and Other Routers
 
 With the [Rails controller pattern](/server/transports/#rails-controller), or any other router,

@@ -242,6 +242,12 @@ module MCP
         #   a single process. Not supported in stateless mode, which has no sessions to resume.
         # @param retry_interval [Integer, nil] milliseconds the SSE `retry` field of each priming event asks the client to
         #   wait before reconnecting; without it the client applies its own delay. Requires `event_store`.
+        # @param server_card [MCP::ServerCard, nil] an experimental Server Card (SEP-2127) to serve at `/server-card` below
+        #   the path the transport is mounted at, which is `<streamable-http-url>/server-card` when it is mounted at its endpoint
+        #   (`mount transport => "/mcp"` serves `/mcp/server-card`). GET, HEAD, and OPTIONS are answered by `MCP::ServerCard::RackApp`,
+        #   and other methods at that path with HTTP 405. The card is public discovery metadata that clients read before they hold
+        #   a credential, from any origin, so it is served ahead of bearer enforcement and the `Origin` check;
+        #   the `Host` check of the DNS rebinding protection still applies.
         def initialize(
           server,
           stateless: false,
@@ -269,7 +275,8 @@ module MCP
           scope_matcher: nil,
           max_stream_lifetime: DEFAULT_MAX_STREAM_LIFETIME,
           event_store: nil,
-          retry_interval: nil
+          retry_interval: nil,
+          server_card: nil
         )
           super(server)
           # Maps `session_id` to `{ get_sse_stream: stream_object, server_session: ServerSession, last_active_at: float_from_monotonic_clock, origin: origin_header }`.
@@ -440,6 +447,10 @@ module MCP
 
           @retry_interval = retry_interval
 
+          # Built ahead of the subscription bus listener and the reaper thread, so a `server_card` that is not
+          # an `MCP::ServerCard` fails before the transport has anything to tear down.
+          @server_card_app = server_card && MCP::ServerCard::RackApp.new(server_card)
+
           # `close` sets the flag and signals the reaper under `@mutex`, so the reaper leaves its wait at once instead of
           # being killed in the middle of a reap.
           @closing = false
@@ -570,6 +581,13 @@ module MCP
         end
 
         def handle_request(request)
+          # The Server Card (SEP-2127) is read before a client holds any credential, and browser-based clients read it
+          # from any origin, so neither bearer enforcement nor the `Origin` check applies to it. The `Host` check does:
+          # a name the transport does not answer to gets no card either.
+          if @server_card_app && request.path_info == MCP::ServerCard::PATH
+            return (@dns_rebinding_protection && validate_host(request)) || @server_card_app.call(request.env)
+          end
+
           rebinding_error = validate_dns_rebinding(request)
           return rebinding_error if rebinding_error
 

@@ -8,8 +8,8 @@ require_relative "icon"
 module MCP
   # An MCP Server Card (SEP-2127): a static, public JSON document that describes a remote MCP server (its identity,
   # its HTTP endpoints, and the protocol versions they serve) so that a client can discover and configure a connection
-  # before opening one. `RackApp` serves a card, normally routed at `<streamable-http-url>/server-card`,
-  # the location the extension reserves for it.
+  # before opening one. `RackApp` serves a card, and `StreamableHTTPTransport.new(server, server_card:)` serves it
+  # at `<streamable-http-url>/server-card`, the location the extension reserves for it.
   #
   # Experimental: SEP-2127 charters the extension, whose wire format is maintained in the extension repository and still
   # marked experimental there, so this API may change with it. The `$schema` URL every card must carry is fixed by the
@@ -25,11 +25,11 @@ module MCP
   # a literal `value`, a `default`, or `choices`, and no URL may carry userinfo. That check is a guard, not a guarantee:
   # it cannot tell a credential placed in a member it does not know about.
   #
-  # @example A card built from the server's own identity, served by `RackApp`
+  # @example A card built from the server's own identity, served by the transport
   #   server = MCP::Server.new(name: "com.example/weather", version: "1.0.0", description: "Weather forecasts.")
   #   card = MCP::ServerCard.from_server(server, url: "https://mcp.example.com/mcp")
-  #   app = MCP::ServerCard::RackApp.new(card)
-  #   # routed at /mcp/server-card, the card is served at https://mcp.example.com/mcp/server-card
+  #   transport = MCP::Server::Transports::StreamableHTTPTransport.new(server, server_card: card)
+  #   # mounted at /mcp, the card is served at https://mcp.example.com/mcp/server-card
   #
   # https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2127-mcp-server-cards.md
   # https://github.com/modelcontextprotocol/ext-server-card

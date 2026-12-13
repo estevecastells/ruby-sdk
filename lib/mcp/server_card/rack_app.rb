@@ -11,7 +11,9 @@ module MCP
     # a matching `If-None-Match` revalidates with `304 Not Modified`. HEAD gets the headers of a GET, and OPTIONS
     # answers the preflight a cross-origin conditional GET needs, since `If-None-Match` is not a CORS-safelisted header.
     #
-    # Route `<streamable-http-url>/server-card`, the location the extension reserves for a server's card, to it:
+    # `StreamableHTTPTransport.new(server, server_card:)` serves the card through this app. Use the app directly where
+    # the transport is not mounted at its endpoint, such as the Rails controller pattern, routing
+    # `<streamable-http-url>/server-card` to it:
     #
     #   # config/routes.rb
     #   match "/mcp/server-card", to: MCP::ServerCard::RackApp.new(card), via: [:get, :head, :options]
