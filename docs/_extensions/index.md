@@ -17,3 +17,5 @@ The extensions this SDK ships support for:
 - [MCP Apps](/extensions/mcp-apps/) (SEP-1865) - interactive HTML user interfaces rendered by the host for tool results
 - [Skills](/extensions/skills/) (SEP-2640) - Agent Skills served over MCP resources, with digest-verified reads on the client
 - [Tasks](/extensions/tasks/) (SEP-2663) - long-running tool calls answered with a task that the client polls
+- [Server Cards](/extensions/server-cards/) (SEP-2127, experimental) - a public JSON document describing a remote server for discovery before connecting;
+  it is served over HTTP and not negotiated
