@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "events_test_helper"
 
 module MCP
   # Integration tests for the SEP-3415 Events extension over `Server#handle`.
@@ -24,6 +25,7 @@ module MCP
         payload_schema: { properties: { incidentId: { type: "string" } } },
       )
       @deploy = Events::EventType.new(name: "deploy.finished", description: "Fires when a deploy finishes")
+      @webhook = EventsTestHelper::RecordingWebhookClient.new
       @server = build_server
       @alice = token(subject: "alice")
       @bob = token(subject: "bob")
@@ -87,6 +89,8 @@ module MCP
       assert_raises(ArgumentError) { Server.new(name: "plain", event_store: Events::SubscriptionStore.new) }
       assert_raises(ArgumentError) { Server.new(name: "plain", event_principal: ->(_context) { "p" }) }
       assert_raises(ArgumentError) { Server.new(name: "plain", event_callback_url_validator: ->(_uri, principal:) { principal }) }
+      assert_raises(ArgumentError) { Server.new(name: "plain", event_deliverer: Events::InlineDeliverer.new) }
+      assert_raises(ArgumentError) { Server.new(name: "plain", event_webhook_client: @webhook) }
     end
 
     test "events must be event types with unique names" do
@@ -102,6 +106,8 @@ module MCP
       assert_raises(ArgumentError) { build_server(event_max_ttl_ms: 1000) }
       assert_raises(ArgumentError) { build_server(max_event_subscriptions: 0) }
       assert_raises(ArgumentError) { build_server(event_principal: "alice") }
+      assert_raises(ArgumentError) { build_server(event_deliverer: :inline) }
+      assert_raises(ArgumentError) { Server.new(name: "events_test", events: [], event_webhook_client: Object.new) }
     end
 
     # events/list
@@ -652,7 +658,7 @@ module MCP
     private
 
     def build_server(events: [@incident, @deploy], **options)
-      Server.new(name: "events_test", events: events, **options)
+      Server.new(name: "events_test", events: events, event_webhook_client: @webhook, **options)
     end
 
     def token(subject:, client_id: "app", issuer: "https://as.example.com", scopes: [])

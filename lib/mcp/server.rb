@@ -246,10 +246,13 @@ module MCP
       event_store: nil,
       event_principal: nil,
       event_callback_url_validator: nil,
+      event_deliverer: nil,
+      event_webhook_client: nil,
       event_ttl_ms: EventManager::DEFAULT_TTL_MS,
       event_max_ttl_ms: EventManager::DEFAULT_MAX_TTL_MS,
       max_event_subscriptions: EventManager::DEFAULT_MAX_SUBSCRIPTIONS,
       max_event_subscriptions_per_host: EventManager::DEFAULT_MAX_SUBSCRIPTIONS_PER_HOST,
+      max_event_verifications_per_host: EventManager::DEFAULT_VERIFICATIONS_PER_HOST,
       event_legacy_lifecycle: false,
       transport: nil
     )
@@ -321,9 +324,12 @@ module MCP
       # Array serves an empty catalog). The other options only tune the enabled feature: `event_store` is where
       # subscriptions are kept (in memory by default, see `Events::SubscriptionStore`), `event_principal` names
       # the caller a subscription belongs to on a server that verifies no access token, `event_callback_url_validator`
-      # decides which callback URLs are accepted, `event_ttl_ms` and `event_max_ttl_ms` are the default and the longest
-      # lifetime granted, and `max_event_subscriptions` bounds the live subscriptions of one principal (`nil` for no bound),
-      # `max_event_subscriptions_per_host` those it holds to one callback host. The extension is defined for protocol
+      # decides which callback URLs are accepted, `event_deliverer` makes the attempts of a delivery (in the background
+      # by default, see `Events::BackgroundDeliverer`), `event_webhook_client` sends the POSTs (see `Events::WebhookClient`),
+      # `event_ttl_ms` and `event_max_ttl_ms` are the default and the longest lifetime granted, and
+      # `max_event_subscriptions` bounds the live subscriptions of one principal (`nil` for no bound),
+      # `max_event_subscriptions_per_host` those it holds to one callback host, and `max_event_verifications_per_host`
+      # the verification challenges sent to one callback host in ten minutes, whoever asks. The extension is defined for protocol
       # revision 2026-07-28 and later, so the methods answer Method not found on an older lifecycle unless
       # `event_legacy_lifecycle` is true.
       @event_legacy_lifecycle = event_legacy_lifecycle
@@ -333,13 +339,19 @@ module MCP
           store: event_store,
           principal: event_principal,
           callback_url_validator: event_callback_url_validator,
+          deliverer: event_deliverer,
+          webhook_client: event_webhook_client,
+          exception_reporter: ->(exception, context) { report_exception(exception, context) },
           ttl_ms: event_ttl_ms,
           max_ttl_ms: event_max_ttl_ms,
           max_subscriptions: max_event_subscriptions,
           max_subscriptions_per_host: max_event_subscriptions_per_host,
+          max_verifications_per_host: max_event_verifications_per_host,
         )
-      elsif event_store || event_principal || event_callback_url_validator || event_legacy_lifecycle
-        raise ArgumentError, "event_store/event_principal/event_callback_url_validator/event_legacy_lifecycle require events to enable the events extension"
+      elsif event_store || event_principal || event_callback_url_validator || event_deliverer || event_webhook_client || event_legacy_lifecycle
+        raise ArgumentError,
+          "event_store/event_principal/event_callback_url_validator/event_deliverer/event_webhook_client/event_legacy_lifecycle " \
+            "require events to enable the events extension"
       end
 
       validate_tool_names!(tools.map(&:name_value))
@@ -500,6 +512,36 @@ module MCP
       indexed = prompts.to_h { |p| [p.name_value, p] }
       validate!(prompts: indexed)
       @prompts = indexed
+    end
+
+    # Publishes an event of the Events extension (SEP-3415) to the webhook subscriptions it matches: each gets
+    # a signed POST of `{ eventId, name, timestamp, data, cursor }` through the server's `event_deliverer`, which
+    # by default makes the attempts in the background (`MCP::Events::BackgroundDeliverer`).
+    # Returns the `MCP::Events::Delivery` objects that were handed to the deliverer.
+    #
+    #   server.publish_event("incident.created", { incidentId: "INC-1234", severity: "P1" }, event_id: incident.id)
+    #
+    # @param name [String] The name of one of the server's event types.
+    # @param data [Hash] The payload, as the event type's `payload_schema` describes it. Keep it small:
+    #   enough to identify the event, with the rest read through tools.
+    # @param event_id [String, nil] The upstream's stable identifier of the event; generated when omitted.
+    # @param timestamp [Time, nil] When the event occurred; now when omitted.
+    # @param subscription_id [String, nil] Deliver to this subscription only.
+    def publish_event(name, data, event_id: nil, timestamp: nil, subscription_id: nil)
+      event_manager!.publish(name, data, event_id: event_id, timestamp: timestamp, subscription_id: subscription_id)
+    end
+
+    # Makes one attempt at a delivery, for an `event_deliverer` that runs attempts in a job system. Returns
+    # an `MCP::Events::WebhookClient::Result`: retry while it is `retryable?`.
+    def deliver_event(delivery)
+      event_manager!.attempt_delivery(delivery)
+    end
+
+    # Ends a webhook subscription from the server's side and tells its endpoint with a `terminated` envelope,
+    # as when the principal's access was revoked. The envelope is sent from this call, and tried up to three times.
+    # Returns the removed `MCP::Events::Subscription`, or nil.
+    def terminate_event_subscription(subscription_id, code: ErrorCodes::FORBIDDEN, message: "Forbidden", data: nil)
+      event_manager!.terminate(subscription_id, code: code, message: message, data: data)
     end
 
     def define_custom_method(method_name:, &block)
@@ -1910,6 +1952,10 @@ module MCP
       @event_manager.unsubscribe(request, server_context: server_context)
     rescue Events::Error => e
       raise events_error(e, request)
+    end
+
+    def event_manager!
+      @event_manager || raise(ArgumentError, "This server serves no events; pass events: to MCP::Server.new.")
     end
 
     # How a refusal of the events extension is named for instrumentation.

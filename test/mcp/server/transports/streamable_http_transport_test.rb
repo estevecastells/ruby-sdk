@@ -7551,7 +7551,12 @@ module MCP
 
         test "modern POST of an events webhook method checks Mcp-Name against the event name" do
           # SEP-3415 routes `events/subscribe` and `events/unsubscribe` by `params.name`, as `tools/call` is.
-          server = Server.new(name: "events", events: [Events::EventType.new(name: "incident.created", description: "An incident was created")])
+          server = Server.new(
+            name: "events",
+            events: [Events::EventType.new(name: "incident.created", description: "An incident was created")],
+            # Vouches for the URL, so no verification challenge is sent to it.
+            event_callback_url_validator: ->(_uri, **) { :verified },
+          )
           transport = StreamableHTTPTransport.new(server)
           token = Server::OAuth::AccessToken.new(token: "t", subject: "alice", client_id: "app")
           delivery = { mode: "webhook", url: "https://hooks.example.com/mcp", secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }

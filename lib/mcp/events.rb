@@ -10,16 +10,21 @@ module MCP
   # with `events/list`; each has a name, an `inputSchema` for the subscription arguments, a `payloadSchema` and
   # the delivery modes it supports. The SDK serves the webhook mode: a client registers an `https` callback URL and
   # its own signing secret with `events/subscribe`, and refreshes the subscription before the granted `refreshBefore`
-  # or removes it with `events/unsubscribe`. The poll (`events/poll`) and push (`events/stream`) modes are not served.
+  # or removes it with `events/unsubscribe`. Each event the server publishes reaches the matching subscriptions as
+  # a Standard Webhooks POST. The poll (`events/poll`) and push (`events/stream`) modes are not served.
   #
   # The normative specification lives in the ext-events repository:
   # https://github.com/modelcontextprotocol/ext-events
   # https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md
   module Events
+    autoload :BackgroundDeliverer, "mcp/events/background_deliverer"
+    autoload :Delivery, "mcp/events/delivery"
     autoload :EventType, "mcp/events/event_type"
+    autoload :InlineDeliverer, "mcp/events/inline_deliverer"
     autoload :Signature, "mcp/events/signature"
     autoload :Subscription, "mcp/events/subscription"
     autoload :SubscriptionStore, "mcp/events/subscription_store"
+    autoload :WebhookClient, "mcp/events/webhook_client"
 
     EXTENSION_ID = "io.modelcontextprotocol/events"
 

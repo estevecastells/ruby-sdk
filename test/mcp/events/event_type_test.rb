@@ -90,8 +90,43 @@ module MCP
         refute event_type.authorized?({ "team" => "web" }, principal: "p", server_context: :context)
       end
 
-      test "authorize must be callable" do
-        assert_raises(ArgumentError) { EventType.new(name: "tick", description: "x", authorize: true) }
+      test "authorize, match and transform must be callable" do
+        [:authorize, :match, :transform].each do |option|
+          assert_raises(ArgumentError) { EventType.new(name: "tick", description: "x", option => true) }
+        end
+      end
+
+      test "match? is true and data_for is the published data without the callables" do
+        event_type = EventType.new(name: "tick", description: "x")
+
+        assert event_type.match?({ n: 1 }, :subscription)
+        assert_equal({ n: 1 }, event_type.data_for({ n: 1 }, :subscription))
+      end
+
+      test "match? asks the callable with the data and the subscription" do
+        seen = []
+        event_type = EventType.new(
+          name: "tick",
+          description: "x",
+          match: ->(data, subscription) {
+            seen << [data, subscription]
+            data[:severity] == "P1" ? :yes : nil
+          },
+        )
+
+        assert_same true, event_type.match?({ severity: "P1" }, :subscription)
+        assert_same false, event_type.match?({ severity: "P2" }, :subscription)
+        assert_equal [[{ severity: "P1" }, :subscription], [{ severity: "P2" }, :subscription]], seen
+      end
+
+      test "data_for is what transform returns for the data and the subscription" do
+        event_type = EventType.new(
+          name: "tick",
+          description: "x",
+          transform: ->(data, subscription) { data.merge(for: subscription) },
+        )
+
+        assert_equal({ n: 1, for: :subscription }, event_type.data_for({ n: 1 }, :subscription))
       end
     end
   end
