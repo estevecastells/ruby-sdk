@@ -1868,6 +1868,63 @@ module MCP
           refute(@transport.instance_variable_get(:@sessions).key?(session_id))
         end
 
+        test "an error that escapes the server on events/subscribe is reported without the subscription secret" do
+          reported = []
+          original_reporter = MCP.configuration.exception_reporter
+          MCP.configuration.exception_reporter = ->(error, context) { reported << [error, context] }
+          @server.stubs(:handle).raises(StandardError, "boom")
+          params = { name: "orders", delivery: { mode: "webhook", url: "https://hooks.example.com/a", secret: "whsec_reported_nowhere" } }
+
+          response = @transport.handle_request(modern_rack_request(modern_body("events/subscribe", params)))
+
+          assert_equal(500, response[0])
+          assert_equal(["boom"], reported.map { |error, _context| error.message })
+          request = JSON.parse(reported.first[1][:request])
+          assert_equal("[FILTERED]", request.dig("params", "delivery", "secret"))
+          assert_equal("https://hooks.example.com/a", request.dig("params", "delivery", "url"))
+          refute_includes(reported.inspect, "whsec_reported_nowhere")
+        ensure
+          MCP.configuration.exception_reporter = original_reporter
+        end
+
+        test "an error that escapes the server on another request is reported with the body as it came" do
+          reported = []
+          original_reporter = MCP.configuration.exception_reporter
+          MCP.configuration.exception_reporter = ->(_error, context) { reported << context }
+          @server.stubs(:handle).raises(StandardError, "boom")
+          body = modern_body("tools/list", {})
+
+          @transport.handle_request(modern_rack_request(body))
+
+          assert_equal([body], reported.map { |context| context[:request] })
+        ensure
+          MCP.configuration.exception_reporter = original_reporter
+        end
+
+        test "an error on the legacy path is reported without the subscription secret of an events/subscribe" do
+          session_id = initialize_test_session
+          reported = []
+          original_reporter = MCP.configuration.exception_reporter
+          MCP.configuration.exception_reporter = ->(_error, context) { reported << context }
+          @transport.stubs(:handle_regular_request).raises(StandardError, "boom")
+          body = {
+            jsonrpc: "2.0",
+            method: "events/subscribe",
+            id: 2,
+            params: { name: "orders", delivery: { mode: "webhook", url: "https://hooks.example.com/a", secret: "whsec_reported_nowhere" } },
+          }.to_json
+
+          response = @transport.handle_request(
+            create_rack_request("POST", "/", { "CONTENT_TYPE" => "application/json", "HTTP_MCP_SESSION_ID" => session_id }, body),
+          )
+
+          assert_equal(500, response[0])
+          assert_equal("[FILTERED]", JSON.parse(reported.first[:request]).dig("params", "delivery", "secret"))
+          refute_includes(reported.inspect, "whsec_reported_nowhere")
+        ensure
+          MCP.configuration.exception_reporter = original_reporter
+        end
+
         test "responds with 405 for unsupported methods" do
           request = create_rack_request(
             "PUT",
@@ -7490,6 +7547,42 @@ module MCP
           body = JSON.parse(response[2][0])
           assert_equal(-32020, body.dig("error", "code"))
           assert_includes body.dig("error", "message"), "Mcp-Name"
+        end
+
+        test "modern POST of an events webhook method checks Mcp-Name against the event name" do
+          # SEP-3415 routes `events/subscribe` and `events/unsubscribe` by `params.name`, as `tools/call` is.
+          server = Server.new(name: "events", events: [Events::EventType.new(name: "incident.created", description: "An incident was created")])
+          transport = StreamableHTTPTransport.new(server)
+          token = Server::OAuth::AccessToken.new(token: "t", subject: "alice", client_id: "app")
+          delivery = { mode: "webhook", url: "https://hooks.example.com/mcp", secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }
+
+          ["events/subscribe", "events/unsubscribe"].each do |method|
+            body = modern_body(method, { name: "incident.created", delivery: delivery })
+
+            missing = transport.handle_request(modern_rack_request(body, name_header: nil))
+            mismatched = transport.handle_request(modern_rack_request(body, name_header: "deploy.finished"))
+
+            [missing, mismatched].each do |response|
+              assert_equal 400, response[0]
+              assert_equal(-32020, JSON.parse(response[2][0]).dig("error", "code"))
+            end
+          end
+
+          subscribed = transport.handle_request(
+            modern_rack_request(
+              modern_body("events/subscribe", { name: "incident.created", delivery: delivery }),
+              headers: { Server::OAuth::ENV_KEY => token },
+            ),
+          )
+
+          assert_equal 200, subscribed[0]
+          assert_match(/\Asub_/, JSON.parse(subscribed[2][0]).dig("result", "id"))
+          assert_equal 1, server.event_manager.store.size
+
+          listed = transport.handle_request(modern_rack_request(modern_body("events/list", {})))
+
+          assert_equal 200, listed[0]
+          assert_equal ["incident.created"], JSON.parse(listed[2][0]).dig("result", "events").map { |event| event["name"] }
         end
 
         test "modern POST decodes the base64 Mcp-Name sentinel and enforces the match" do

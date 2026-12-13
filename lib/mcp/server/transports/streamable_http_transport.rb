@@ -526,6 +526,9 @@ module MCP
           Methods::TOOLS_CALL => :name,
           Methods::RESOURCES_READ => :uri,
           Methods::PROMPTS_GET => :name,
+          # The Events extension (SEP-3415) routes its webhook methods by event name the same way.
+          Methods::EVENTS_SUBSCRIBE => :name,
+          Methods::EVENTS_UNSUBSCRIBE => :name,
         }.freeze
         NAME_BEARING_METHODS = NAME_MEMBER_BY_METHOD.keys.freeze
 
@@ -1235,12 +1238,25 @@ module MCP
             [200, SSE_HEADERS.dup, [sse_body]]
           end
         rescue StandardError => e
-          MCP.configuration.exception_reporter.call(e, { request: body_string })
+          MCP.configuration.exception_reporter.call(e, { request: reportable_body(body, body_string) })
           json_rpc_error_response(
             status: 500,
             code: JsonRpcHandler::ErrorCode::INTERNAL_ERROR,
             message: "Internal server error",
           )
+        end
+
+        # The request body as the exception reporter gets it. `events/subscribe` carries the subscription's signing
+        # secret (SEP-3415), so a body holding one is reported with the secret replaced, as `Server#handle` reports
+        # it; every other body is reported as it came. `body` is `nil` when the error came before it was parsed.
+        def reportable_body(body, body_string)
+          messages = body.is_a?(Array) ? body : [body]
+          return body_string unless messages.any? { |message| message.is_a?(Hash) && message[:method] == Methods::EVENTS_SUBSCRIBE }
+
+          filtered = messages.map do |message|
+            message.is_a?(Hash) && message[:method] == Methods::EVENTS_SUBSCRIBE ? MCP::Events.reportable_request(message) : message
+          end
+          JSON.generate(body.is_a?(Array) ? filtered : filtered.first)
         end
 
         # A response that cannot be generated answers its request with Internal error, as `JsonRpcHandler.handle_json`
@@ -1334,7 +1350,7 @@ module MCP
 
               finish_request_stream(sink, response)
             rescue StandardError => e
-              MCP.configuration.exception_reporter.call(e, { request: body_string })
+              MCP.configuration.exception_reporter.call(e, { request: reportable_body(body, body_string) })
 
               finish_request_stream(sink, {
                 jsonrpc: "2.0",
@@ -2306,7 +2322,7 @@ module MCP
             end
           end
         rescue StandardError => e
-          MCP.configuration.exception_reporter.call(e, { request: body_string })
+          MCP.configuration.exception_reporter.call(e, { request: reportable_body(body, body_string) })
           json_rpc_error_response(
             status: 500,
             code: JsonRpcHandler::ErrorCode::INTERNAL_ERROR,

@@ -13,6 +13,7 @@ require_relative "progress"
 require_relative "protocol_deprecations"
 require_relative "server_context"
 require_relative "server/capabilities"
+require_relative "server/event_manager"
 require_relative "server/input_required_result"
 require_relative "server/oauth"
 require_relative "server/pagination"
@@ -193,6 +194,9 @@ module MCP
 
     attr_accessor :description, :name, :title, :version, :website_url, :instructions, :server_context, :configuration, :transport, :logging_message_notification
     attr_reader :tools, :prompts, :icons, :resources, :resource_templates, :page_size, :client_capabilities, :ttl_ms, :cache_scope, :request_state_security, :capabilities, :task_manager
+    # The `MCP::Server::EventManager` that keeps the webhook subscriptions of the Events extension (SEP-3415),
+    # or nil when the server serves no events.
+    attr_reader :event_manager
     # The skills registered with `skills:` as a frozen Array (an empty one when only `skills_handlers` configured
     # the extension), or nil when the server serves no skills.
     attr_reader :skills
@@ -208,7 +212,7 @@ module MCP
     def capabilities=(value)
       candidate = normalize_capabilities(value)
       validate_skills_capabilities!(candidate)
-      @capabilities = with_tasks_extension(candidate)
+      @capabilities = with_events_extension(with_tasks_extension(candidate))
     end
 
     def initialize(
@@ -238,6 +242,15 @@ module MCP
       task_ttl_ms: TaskManager::DEFAULT_TTL_MS,
       task_poll_interval_ms: TaskManager::DEFAULT_POLL_INTERVAL_MS,
       max_tasks: TaskManager::DEFAULT_MAX_TASKS,
+      events: nil,
+      event_store: nil,
+      event_principal: nil,
+      event_callback_url_validator: nil,
+      event_ttl_ms: EventManager::DEFAULT_TTL_MS,
+      event_max_ttl_ms: EventManager::DEFAULT_MAX_TTL_MS,
+      max_event_subscriptions: EventManager::DEFAULT_MAX_SUBSCRIPTIONS,
+      max_event_subscriptions_per_host: EventManager::DEFAULT_MAX_SUBSCRIPTIONS_PER_HOST,
+      event_legacy_lifecycle: false,
       transport: nil
     )
       @description = description
@@ -304,10 +317,35 @@ module MCP
         raise ArgumentError, "task_store/task_executor require task_augmentation to enable the tasks extension"
       end
 
+      # Events extension (SEP-3415): enabled by providing `events`, the event types clients may subscribe to (an empty
+      # Array serves an empty catalog). The other options only tune the enabled feature: `event_store` is where
+      # subscriptions are kept (in memory by default, see `Events::SubscriptionStore`), `event_principal` names
+      # the caller a subscription belongs to on a server that verifies no access token, `event_callback_url_validator`
+      # decides which callback URLs are accepted, `event_ttl_ms` and `event_max_ttl_ms` are the default and the longest
+      # lifetime granted, and `max_event_subscriptions` bounds the live subscriptions of one principal (`nil` for no bound),
+      # `max_event_subscriptions_per_host` those it holds to one callback host. The extension is defined for protocol
+      # revision 2026-07-28 and later, so the methods answer Method not found on an older lifecycle unless
+      # `event_legacy_lifecycle` is true.
+      @event_legacy_lifecycle = event_legacy_lifecycle
+      @event_manager = if !events.nil?
+        EventManager.new(
+          event_types: events,
+          store: event_store,
+          principal: event_principal,
+          callback_url_validator: event_callback_url_validator,
+          ttl_ms: event_ttl_ms,
+          max_ttl_ms: event_max_ttl_ms,
+          max_subscriptions: max_event_subscriptions,
+          max_subscriptions_per_host: max_event_subscriptions_per_host,
+        )
+      elsif event_store || event_principal || event_callback_url_validator || event_legacy_lifecycle
+        raise ArgumentError, "event_store/event_principal/event_callback_url_validator/event_legacy_lifecycle require events to enable the events extension"
+      end
+
       validate_tool_names!(tools.map(&:name_value))
       validate!
 
-      @capabilities = with_tasks_extension(@capabilities)
+      @capabilities = with_events_extension(with_tasks_extension(@capabilities))
       @client_capabilities = nil
       @logging_message_notification = nil
 
@@ -335,6 +373,12 @@ module MCP
         @handlers[Methods::TASKS_GET] = method(:get_task)
         @handlers[Methods::TASKS_UPDATE] = method(:update_task)
         @handlers[Methods::TASKS_CANCEL] = method(:cancel_task)
+      end
+
+      if @event_manager
+        @handlers[Methods::EVENTS_LIST] = method(:list_events)
+        @handlers[Methods::EVENTS_SUBSCRIBE] = method(:subscribe_event)
+        @handlers[Methods::EVENTS_UNSUBSCRIBE] = method(:unsubscribe_event)
       end
 
       # The protocol's own request methods, as opposed to the notifications above and to custom methods
@@ -885,6 +929,20 @@ module MCP
         )
       end
 
+      # The Events extension "is defined for protocol revision 2026-07-28 and later" (SEP-3415), so on an older
+      # lifecycle its methods do not exist unless the server opted in with `event_legacy_lifecycle`.
+      if Methods::EVENTS_METHODS.include?(method) && !@event_legacy_lifecycle && !modern_request?(request, session)
+        raise RequestHandlerError.new(
+          "Method not found: #{method} is defined for protocol revision 2026-07-28 and later (SEP-3415)",
+          request,
+          error_type: :method_not_found,
+          error_code: JsonRpcHandler::ErrorCode::METHOD_NOT_FOUND,
+        )
+      end
+
+      # What of the request may leave the process in an exception report: everything but a credential it carries.
+      reportable = reportable_request(method, request)
+
       begin
         # The same snapshot `initialize` and `server/discover` advertise, so dispatch cannot disagree with it.
         Methods.ensure_capability!(method, effective_capabilities)
@@ -929,7 +987,7 @@ module MCP
         reported_exception = nil
         instrument_call(
           method,
-          server_context: { request: request },
+          server_context: { request: reportable },
           exception_already_reported: ->(e) { reported_exception.equal?(e) },
         ) do |instrumentation_data|
           # Cancelled before its handler starts, as a request is when its session ended while it was being admitted.
@@ -1041,7 +1099,7 @@ module MCP
           # A handler's `require_scopes!` failure is a client authorization error, not a server fault:
           # surface it as an invalid-request JSON-RPC error whose message names the missing scopes.
           # HTTP-level 403 challenges remain the transport `required_scopes` gate's job.
-          report_exception(e, { request: request })
+          report_exception(e, { request: reportable })
           instrumentation_data.merge!(error: :insufficient_scope)
           next cancelled_response(cancellation, instrumentation_data) if cancellation&.cancelled?
 
@@ -1051,18 +1109,19 @@ module MCP
         rescue RequestHandlerError => e
           # A task method that names no task of the caller is an ordinary answer, and one any client can provoke at will,
           # so it is not an exception to report.
-          report_exception(e.original_error || e, { request: request }) unless unreported_task_error?(e.original_error)
+          # The same goes for a refusal of the events extension, which says what the caller got wrong.
+          report_exception(e.original_error || e, { request: reportable }) unless unreported_task_error?(e.original_error) || e.original_error.is_a?(Events::Error)
           instrumentation_data.merge!(error: e.error_type)
           next cancelled_response(cancellation, instrumentation_data) if cancellation&.cancelled?
 
           reported_exception = e
           raise e
         rescue => e
-          report_exception(e, { request: request })
+          report_exception(e, { request: reportable })
           instrumentation_data.merge!(error: :internal_error)
           next cancelled_response(cancellation, instrumentation_data) if cancellation&.cancelled?
 
-          wrapped = RequestHandlerError.new("Internal error handling #{method} request", request, original_error: e)
+          wrapped = RequestHandlerError.new("Internal error handling #{method} request", reportable, original_error: e)
           reported_exception = wrapped
           raise wrapped
         end
@@ -1091,6 +1150,13 @@ module MCP
       return false unless era.nil?
 
       RequestEnvelope.modern?(request.is_a?(Hash) ? request[:params] : nil)
+    end
+
+    # `events/subscribe` is the one request whose params carry a credential by specification, the signing secret of
+    # the subscription (SEP-3415). Exception reporters are usually error trackers, so the secret is replaced in
+    # the copy of the request they are given. Every other request is reported as it came.
+    def reportable_request(method, request)
+      method == Methods::EVENTS_SUBSCRIBE ? Events.reportable_request(request) : request
     end
 
     # `_meta` is an object on every request (`MetaObject`); a String, Array, or number there carries no envelope,
@@ -1546,10 +1612,21 @@ module MCP
     # (stateless Streamable HTTP) cannot keep the promise the `listChanged` and `subscribe` flags make, so they are
     # left out, as `server/discover` leaves them out when `subscriptions/listen` is not served.
     def handshake_capabilities
-      advertised = effective_capabilities
+      advertised = without_modern_only_extensions(effective_capabilities)
       return advertised unless @transport.respond_to?(:delivers_notifications?) && !@transport.delivers_notifications?
 
       without_notification_flags(advertised)
+    end
+
+    # `initialize` negotiates the older lifecycle, where the Events extension is not served unless the server opted in.
+    def without_modern_only_extensions(capabilities)
+      return capabilities if @event_manager.nil? || @event_legacy_lifecycle
+
+      extensions = capabilities[:extensions]
+      return capabilities unless extensions.is_a?(Hash) && extensions.key?(Events::EXTENSION_ID)
+
+      remaining = extensions.reject { |id, _| id == Events::EXTENSION_ID }
+      remaining.empty? ? capabilities.reject { |name, _| name == :extensions } : capabilities.merge(extensions: remaining)
     end
 
     def without_notification_flags(capabilities)
@@ -1799,6 +1876,62 @@ module MCP
 
       extensions = (capabilities[:extensions] || {}).merge(Tasks::EXTENSION_ID => {})
       capabilities.merge(extensions: extensions)
+    end
+
+    # An events-serving server declares the events extension (SEP-3415) through the SEP-2133 `extensions` capability
+    # member, in the capabilities given at construction and in any assigned later. The settings object is empty:
+    # the catalog is fixed at construction, so no `notifications/events/list_changed` is ever sent.
+    def with_events_extension(capabilities)
+      return capabilities unless @event_manager
+
+      extensions = (capabilities[:extensions] || {}).merge(Events::EXTENSION_ID => {})
+      capabilities.merge(extensions: extensions)
+    end
+
+    # `events/list` (SEP-3415): the event types, paginated like the other catalogs. The result is not a `CacheableResult`,
+    # so it carries no cache hints.
+    def list_events(request)
+      page = paginate(@event_manager.event_types, cursor: cursor_from(request), page_size: @page_size, request: request, &:to_h)
+
+      { events: page[:items], nextCursor: page[:next_cursor] }.compact
+    end
+
+    # `events/subscribe` (SEP-3415): registers or refreshes the caller's webhook subscription.
+    def subscribe_event(request, server_context:)
+      validate_object_params!(request)
+      @event_manager.subscribe(request, server_context: server_context)
+    rescue Events::Error => e
+      raise events_error(e, Events.reportable_request(request))
+    end
+
+    # `events/unsubscribe` (SEP-3415): removes the caller's webhook subscription. The result is empty.
+    def unsubscribe_event(request, server_context:)
+      validate_object_params!(request)
+      @event_manager.unsubscribe(request, server_context: server_context)
+    rescue Events::Error => e
+      raise events_error(e, request)
+    end
+
+    # How a refusal of the events extension is named for instrumentation.
+    EVENTS_ERROR_TYPES = {
+      ErrorCodes::NOT_FOUND => :not_found,
+      ErrorCodes::FORBIDDEN => :forbidden,
+      ErrorCodes::RESOURCE_EXHAUSTED => :resource_exhausted,
+      ErrorCodes::UNSUPPORTED => :unsupported,
+      ErrorCodes::CALLBACK_ENDPOINT_ERROR => :callback_endpoint_error,
+    }.freeze
+    private_constant :EVENTS_ERROR_TYPES
+
+    # Answers with the code and the typed `data` the extension defines for the refusal, keeping its message.
+    def events_error(error, request)
+      RequestHandlerError.new(
+        error.message,
+        request,
+        error_type: EVENTS_ERROR_TYPES.fetch(error.code, :invalid_params),
+        error_code: error.code,
+        error_data: error.data,
+        original_error: error,
+      )
     end
 
     # The background half of a task-augmented `tools/call`, run on the task executor. `session` is `nil` on purpose:

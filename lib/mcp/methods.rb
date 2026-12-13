@@ -51,6 +51,14 @@ module MCP
     TASKS_UPDATE = "tasks/update"
     TASKS_CANCEL = "tasks/cancel"
 
+    # Events extension methods (SEP-3415, extension `io.modelcontextprotocol/events`), registered only when a server
+    # configures event types, so an unconfigured server answers `-32601`. The webhook delivery mode is the one served;
+    # `events/poll` and `events/stream` are not registered.
+    EVENTS_LIST = "events/list"
+    EVENTS_SUBSCRIBE = "events/subscribe"
+    EVENTS_UNSUBSCRIBE = "events/unsubscribe"
+    EVENTS_METHODS = [EVENTS_LIST, EVENTS_SUBSCRIBE, EVENTS_UNSUBSCRIBE].freeze
+
     ROOTS_LIST = "roots/list"
     SAMPLING_CREATE_MESSAGE = "sampling/createMessage"
     ELICITATION_CREATE = "elicitation/create"
@@ -118,9 +126,10 @@ module MCP
           require_capability!(method, capabilities, :elicitation)
         when INITIALIZE, PING, SERVER_DISCOVER, NOTIFICATIONS_INITIALIZED, NOTIFICATIONS_ROOTS_LIST_CHANGED,
              NOTIFICATIONS_PROGRESS, NOTIFICATIONS_CANCELLED, NOTIFICATIONS_ELICITATION_COMPLETE,
-             TASKS_GET, TASKS_UPDATE, TASKS_CANCEL
-          # No specific capability required. The tasks methods (SEP-2663) are gated by handler registration instead:
-          # a server without task support never registers them, so they answer `-32601` like any unknown method.
+             TASKS_GET, TASKS_UPDATE, TASKS_CANCEL, EVENTS_LIST, EVENTS_SUBSCRIBE, EVENTS_UNSUBSCRIBE
+          # No specific capability required. The tasks methods (SEP-2663) and the events methods (SEP-3415) are gated by
+          # handler registration instead: a server without the feature never registers them, so they answer `-32601`
+          # like any unknown method.
         end
       end
 
